@@ -1,0 +1,51 @@
+# push / PR：在 Windows 上跑測試
+# 推送 v 開頭的 tag（例如 v1.0.0）：測試通過後編譯 release 版並發佈到 GitHub Release
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 測試
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --locked
+
+  release:
+    name: 編譯並發佈
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build --release
+        run: cargo build --release --locked
+      - name: 打包
+        shell: pwsh
+        run: |
+          $pkg = "pw-vault-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory $pkg | Out-Null
+          Copy-Item target/release/pw-vault.exe $pkg/
+          Copy-Item templates/import-template.csv $pkg/
+          Copy-Item README.md $pkg/
+          Compress-Archive -Path "$pkg/*" -DestinationPath "$pkg.zip"
+      - name: 上傳到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: pw-vault-*.zip
+          generate_release_notes: true

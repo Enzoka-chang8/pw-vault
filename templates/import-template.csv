@@ -1,0 +1,4 @@
+﻿名稱,網址,帳號,密碼,標籤,備註
+【範例】Zendesk 後台,https://example.zendesk.com,agent01@example.com,請改成真實密碼,客服 正式環境,匯入前請刪除所有【範例】列
+【範例】公司 VPN,,andy.vpn,P@ssw0rd!,內部 VPN,"欄位裡有逗號時,整格要用雙引號包起來"
+【範例】測試機 SSH,ssh://10.0.0.1,root,"pa""ss""word",測試機,"密碼本身有雙引號時,要寫成兩個雙引號"

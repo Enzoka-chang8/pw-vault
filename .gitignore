@@ -1,0 +1,18 @@
+# 編譯產物（CI 會自己產生）
+/target
+/dist
+
+# 保險箱資料：絕對不要提交
+*.dat
+*.tmp
+backups/
+
+# 匯出的 CSV 是明碼，一律忽略；只保留匯入範本
+*.csv
+!templates/*.csv
+
+# 編輯器／系統檔
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
