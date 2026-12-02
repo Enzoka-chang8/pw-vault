@@ -1,0 +1,4 @@
+# 把 VC++ 執行階段（VCRUNTIME140.dll 等）靜態編譯進 exe，
+# 讓 exe 在沒有安裝「Visual C++ 可轉散發套件」的電腦上也能直接執行。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

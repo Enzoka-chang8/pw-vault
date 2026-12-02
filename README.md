@@ -2,15 +2,17 @@
 
 本機用的加密帳密工具：**一個 exe 加一個 `vault.dat` 加密檔**，不連網、不依賴任何服務。
 
+> 本專案的全部程式碼、測試、CI 設定與文件，皆由 Claude（Anthropic 的 AI）開發撰寫。
+
 ## 下載與安裝
 
 1. 到 [Releases](https://github.com/Enzoka-chang8/pw-vault/releases/latest) 下載 `pw-vault-版本-windows-x64.zip`。
 2. 解壓縮到你想放的資料夾，例如 `D:\Vault\`。
 3. 打開 `pw-vault.exe`，設定主密碼和找回問題。程式會在**同一個資料夾**建立 `vault.dat`。
 
-不需要安裝 Rust 或其他開發工具。
+不需要安裝 Rust、Visual C++ 執行階段或其他任何套件。
 
-**系統需求**：64 位元 Windows 10／11。如果打開時出現「找不到 VCRUNTIME140.dll」，請安裝微軟的「Visual C++ 可轉散發套件 x64」。
+**系統需求**：64 位元 Windows 10／11。
 
 ## 使用
 
@@ -71,3 +73,7 @@ cargo build --release
 ```
 
 推送 `v` 開頭的 tag 時，GitHub Actions 會自動測試、編譯並發佈到 Releases。
+
+## 開發者
+
+本專案的需求由專案擁有者提出，程式設計、實作、測試、CI/CD 設定與文件撰寫，全部由 [Claude](https://www.anthropic.com/claude)（Anthropic）完成。
