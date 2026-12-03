@@ -634,6 +634,33 @@ mod tests {
         assert_eq!((&a.password, &a.tags, &a.notes), (&b.password, &b.tags, &b.notes));
     }
 
+    /// 開發用：產生示範保險箱（主密碼 Demo12345），平常不會執行。
+    /// 用法：$env:PWV_DEMO_PATH="C:\temp\vault.dat"; cargo test make_demo_vault -- --ignored
+    #[test]
+    #[ignore]
+    fn make_demo_vault() {
+        let path = PathBuf::from(std::env::var("PWV_DEMO_PATH").expect("請設定 PWV_DEMO_PATH"));
+        let _ = fs::remove_file(&path);
+        let mut s = Session::create(path, "Demo12345", Some(("示範問題", "示範答案"))).unwrap();
+        for (title, user, pw, url) in [
+            ("Zendesk 後台", "agent01@example.com", "Zx9!kP2#mQ", "https://example.zendesk.com"),
+            ("公司 VPN", "andy.vpn", "Vpn#2026safe", ""),
+            ("測試機 SSH", "root", "r00t-Test!", "ssh://10.0.0.1"),
+        ] {
+            let id = s.next_id();
+            s.data.entries.push(Entry {
+                id,
+                title: title.into(),
+                url: url.into(),
+                username: user.into(),
+                password: pw.into(),
+                tags: "示範".into(),
+                notes: String::new(),
+            });
+        }
+        s.save().unwrap();
+    }
+
     #[test]
     fn import_template_is_valid() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates").join("import-template.csv");

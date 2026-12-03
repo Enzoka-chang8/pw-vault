@@ -138,7 +138,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
-        Self {
+        #[allow(unused_mut)]
+        let mut app = Self {
             vault_path: default_vault_path(),
             session: None,
             pw1: String::new(),
@@ -160,7 +161,16 @@ impl App {
             focus_search: false,
             scroll_to_selected: false,
             copied_secret: None,
+        };
+        // 開發用：debug 版可用環境變數自動解鎖，方便截圖測試介面。
+        // release 版（發佈給使用者的 exe）會在編譯時完全移除這段程式碼。
+        #[cfg(debug_assertions)]
+        if let Ok(pw) = std::env::var("PWV_DEV_UNLOCK") {
+            if let Ok(s) = Session::open(app.vault_path.clone(), &pw) {
+                app.session = Some(s);
+            }
         }
+        app
     }
 
     // ───────────────────────── 解鎖 / 建立 ─────────────────────────
@@ -1012,33 +1022,59 @@ fn detail_view(
             }
         });
     }
+    ui.add_space(10.0);
+
+    // 快速操作列：選取後不用進編輯就能複製／顯示；horizontal_wrapped 在窄視窗會自動換行，不會被切掉
+    ui.horizontal_wrapped(|ui| {
+        let pw_btn = egui::Button::new(RichText::new("🔑 複製密碼").strong()).min_size(egui::vec2(110.0, 30.0));
+        if ui.add_enabled(!e.password.is_empty(), pw_btn).on_hover_text("30 秒後自動清除剪貼簿").clicked() {
+            *action = Some(Action::Copy(e.id, Field::Password));
+        }
+        let user_btn = egui::Button::new("👤 複製帳號").min_size(egui::vec2(100.0, 30.0));
+        if ui.add_enabled(!e.username.is_empty(), user_btn).clicked() {
+            *action = Some(Action::Copy(e.id, Field::Username));
+        }
+        let eye = if *show_pw { "🙈 隱藏密碼" } else { "👁 顯示密碼" };
+        if ui.add(egui::Button::new(eye).min_size(egui::vec2(100.0, 30.0))).clicked() {
+            *show_pw = !*show_pw;
+        }
+    });
     ui.add_space(12.0);
 
-    let w = (ui.available_width() - 190.0).max(160.0);
-    egui::Grid::new("detail_grid").num_columns(3).spacing([12.0, 10.0]).show(ui, |ui| {
-        ui.label("帳號");
-        ui.add(TextEdit::singleline(&mut e.username.as_str()).desired_width(w));
-        copy_button(ui, action, e.id, Field::Username, !e.username.is_empty());
-        ui.end_row();
-
-        ui.label("密碼");
-        ui.add(TextEdit::singleline(&mut e.password.as_str()).password(!*show_pw).desired_width(w));
+    // 每列：標籤在左、按鈕靠右先排、欄位吃剩下的寬度 → 視窗再窄按鈕也看得到
+    let row = |ui: &mut egui::Ui, label: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
         ui.horizontal(|ui| {
-            copy_button(ui, action, e.id, Field::Password, !e.password.is_empty());
-            if ui.button(if *show_pw { "隱藏" } else { "顯示" }).clicked() {
-                *show_pw = !*show_pw;
-            }
+            ui.add_sized([40.0, 24.0], egui::Label::new(label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| body(ui));
         });
-        ui.end_row();
+        ui.add_space(6.0);
+    };
 
-        ui.label("網址");
+    row(ui, "帳號", &mut |ui| {
+        copy_button(ui, action, e.id, Field::Username, !e.username.is_empty());
+        ui.add(TextEdit::singleline(&mut e.username.as_str()).desired_width(ui.available_width()));
+    });
+    row(ui, "密碼", &mut |ui| {
+        if ui.button(if *show_pw { "隱藏" } else { "顯示" }).clicked() {
+            *show_pw = !*show_pw;
+        }
+        copy_button(ui, action, e.id, Field::Password, !e.password.is_empty());
+        ui.add(
+            TextEdit::singleline(&mut e.password.as_str())
+                .password(!*show_pw)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(ui.available_width()),
+        );
+    });
+    row(ui, "網址", &mut |ui| {
+        // 網址用唯讀欄位顯示（太長會被裁切而不是壓到按鈕），可開啟的另給「開啟」鈕
         if e.url.starts_with("http://") || e.url.starts_with("https://") {
-            ui.hyperlink_to(e.url.as_str(), e.url.as_str());
-        } else {
-            ui.add(TextEdit::singleline(&mut e.url.as_str()).desired_width(w));
+            if ui.button("開啟").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(e.url.as_str()));
+            }
         }
         copy_button(ui, action, e.id, Field::Url, !e.url.is_empty());
-        ui.end_row();
+        ui.add(TextEdit::singleline(&mut e.url.as_str()).desired_width(ui.available_width()));
     });
 
     if !e.notes.is_empty() {
@@ -1122,9 +1158,10 @@ fn set_clipboard(cb: &mut arboard::Clipboard, text: &str, secret: bool) -> Resul
     #[cfg(windows)]
     {
         if secret {
-            // 不進 Win+V 剪貼簿歷程、不同步到雲端
+            // ExcludeClipboardContentFromMonitorProcessing：不進 Win+V 歷程、不同步雲端，
+            // 遵守此標記的第三方剪貼簿管理工具（如 Ditto）也會略過不記錄
             use arboard::SetExtWindows;
-            return cb.set().exclude_from_history().exclude_from_cloud().text(text.to_owned());
+            return cb.set().exclude_from_monitoring().text(text.to_owned());
         }
     }
     let _ = secret;
