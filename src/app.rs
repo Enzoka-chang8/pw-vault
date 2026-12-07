@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, TextEdit};
+use eframe::egui::{self, Align, Align2, Frame, Key, Layout, Margin, Modifiers, RichText, TextEdit, Vec2};
 use zeroize::Zeroize;
 
+use crate::theme;
 use crate::vault::{self, Entry, Session};
 
 const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
@@ -133,13 +134,21 @@ pub struct App {
     focus_search: bool,
     scroll_to_selected: bool,
     copied_secret: Option<String>,
+    /// 程式 icon，顯示在解鎖畫面與空狀態
+    logo: egui::TextureHandle,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_fonts(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
+        let logo = {
+            let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("內建 icon 損毀");
+            let img = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+            cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+        };
         #[allow(unused_mut)]
         let mut app = Self {
+            logo,
             vault_path: default_vault_path(),
             session: None,
             pw1: String::new(),
@@ -165,9 +174,22 @@ impl App {
         // 開發用：debug 版可用環境變數自動解鎖，方便截圖測試介面。
         // release 版（發佈給使用者的 exe）會在編譯時完全移除這段程式碼。
         #[cfg(debug_assertions)]
-        if let Ok(pw) = std::env::var("PWV_DEV_UNLOCK") {
-            if let Ok(s) = Session::open(app.vault_path.clone(), &pw) {
-                app.session = Some(s);
+        {
+            if let Ok(pw) = std::env::var("PWV_DEV_UNLOCK") {
+                if let Ok(s) = Session::open(app.vault_path.clone(), &pw) {
+                    let first = s.data.entries.first().map(|e| e.id);
+                    app.session = Some(s);
+                    // PWV_DEV_SCREEN=edit：直接開啟第一筆的編輯畫面
+                    if let (Ok("edit"), Some(id)) = (std::env::var("PWV_DEV_SCREEN").as_deref(), first) {
+                        app.handle(Action::Edit(id));
+                    }
+                }
+            }
+            // PWV_DEV_THEME=dark / light：強制深淺色，方便截圖檢查兩套配色
+            match std::env::var("PWV_DEV_THEME").as_deref() {
+                Ok("dark") => cc.egui_ctx.set_theme(egui::Theme::Dark),
+                Ok("light") => cc.egui_ctx.set_theme(egui::Theme::Light),
+                _ => {}
             }
         }
         app
@@ -183,29 +205,45 @@ impl App {
         }
         let mut submit = false;
         let mut open_recover = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let p = theme::palette(ctx);
+        let dark = ctx.style().visuals.dark_mode;
+        let logo = self.logo.clone();
+        const FW: f32 = 300.0; // 欄位寬度
+        egui::CentralPanel::default().frame(Frame::none().fill(p.bg2)).show(ctx, |ui| {
+          egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.16);
-                ui.heading(RichText::new("帳密保險箱").size(28.0).strong());
+              ui.add_space(if creating { 28.0 } else { (ui.available_height() * 0.12).max(28.0) });
+              theme::centered(ui, FW + 66.0, |ui| theme::elevated_card(&p, dark).show(ui, |ui| {
+                ui.set_width(FW);
+                ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((logo.id(), Vec2::splat(72.0))));
                 ui.add_space(6.0);
+                ui.label(RichText::new("帳密保險箱").font(theme::bold(24.0)).color(p.text));
+                ui.add_space(2.0);
                 if creating {
-                    ui.label("第一次使用，請設定主密碼（至少 8 個字元）。");
+                    ui.label(RichText::new("第一次使用，請設定主密碼（至少 8 個字元）").color(p.text2));
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("找回功能只會提示前兩碼與後兩碼，無法還原完整主密碼！請抄在紙上另外保存。")
-                            .color(ui.visuals().warn_fg_color),
+                        RichText::new("找回功能只會提示前兩碼與後兩碼，無法還原完整主密碼，請抄在紙上另外保存。")
+                            .size(12.5)
+                            .color(p.warn),
                     );
                 } else {
-                    ui.label("請輸入主密碼解鎖");
+                    ui.label(RichText::new("輸入主密碼以解鎖").color(p.text2));
                 }
-                ui.add_space(12.0);
+                ui.add_space(16.0);
 
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                // 先把 Enter 攔下來自己處理：不等輸入框「失去焦點」才判斷，輸入法狀態怎樣都能觸發。
+                // 解鎖時 Enter 直接解鎖；建立保險箱時 Enter 跳到下一欄，最後一欄才送出。
+                let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 let mut focus_next: u8 = 0;
-                let (r1, s1) = password_field(ui, &mut self.pw1, "主密碼", 280.0);
+                let mut any_focused = false;
+                let (r1, s1) = password_field(ui, &mut self.pw1, "主密碼", FW);
                 if ui.memory(|m| m.focused().is_none()) {
                     r1.request_focus();
                 }
-                if r1.lost_focus() && enter {
+                any_focused |= r1.has_focus();
+                if r1.has_focus() && enter {
                     if creating {
                         focus_next = 2;
                     } else {
@@ -214,72 +252,86 @@ impl App {
                 }
                 let mut stripped = s1;
                 if creating {
-                    let (r2, s2) = password_field(ui, &mut self.pw2, "再輸入一次主密碼", 280.0);
+                    let (r2, s2) = password_field(ui, &mut self.pw2, "再輸入一次主密碼", FW);
                     stripped |= s2;
                     if focus_next == 2 {
                         r2.request_focus();
                     }
-                    if r2.lost_focus() && enter {
+                    any_focused |= r2.has_focus();
+                    if r2.has_focus() && enter {
                         focus_next = 3;
                     }
 
                     ui.add_space(14.0);
-                    ui.label(RichText::new("找回問題（忘記主密碼時，答對可看到主密碼的前兩碼與後兩碼）").small());
+                    ui.label(
+                        RichText::new("找回問題：忘記主密碼時，答對可看到主密碼的前兩碼與後兩碼")
+                            .size(12.5)
+                            .color(p.text2),
+                    );
                     let r3 = ui.add(
                         TextEdit::singleline(&mut self.q_input)
                             .hint_text("問題，例如：我第一台機車的車牌？")
-                            .desired_width(280.0),
+                            .margin(Vec2::new(10.0, 7.0))
+                            .desired_width(FW),
                     );
                     if focus_next == 3 {
                         r3.request_focus();
                     }
-                    if r3.lost_focus() && enter {
+                    any_focused |= r3.has_focus();
+                    if r3.has_focus() && enter {
                         focus_next = 4;
                     }
                     let r4 = ui.add(
                         TextEdit::singleline(&mut self.a_input)
                             .hint_text("答案（不分大小寫）")
-                            .desired_width(280.0),
+                            .margin(Vec2::new(10.0, 7.0))
+                            .desired_width(FW),
                     );
                     if focus_next == 4 {
                         r4.request_focus();
                     }
-                    if r4.lost_focus() && enter {
+                    any_focused |= r4.has_focus();
+                    if r4.has_focus() && enter {
                         submit = true;
                     }
+                }
+                if enter && (!creating || !any_focused) {
+                    submit = true;
                 }
                 if stripped {
                     self.ascii_warn = true;
                 }
                 if self.ascii_warn {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "主密碼只能用英文、數字與符號，中文字元已自動移除",
-                    );
+                    ui.label(RichText::new("主密碼只能用英文、數字與符號，中文字元已自動移除").size(12.5).color(p.warn));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let label = if creating { "建立保險箱" } else { "解鎖" };
-                if ui.add_sized([280.0, 30.0], egui::Button::new(label)).clicked() {
+                if ui.add(theme::primary_button(label, &p).min_size(Vec2::new(FW, 36.0))).clicked() {
                     submit = true;
                 }
                 if let Some(err) = &self.login_error {
-                    ui.add_space(8.0);
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(13.0).color(p.error));
                 }
                 if !creating {
-                    ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new("忘記主密碼？").small()).frame(false)).clicked() {
+                    ui.add_space(4.0);
+                    let forgot = egui::Button::new(RichText::new("忘記主密碼？").size(13.0).color(p.accent)).frame(false);
+                    if ui.add(forgot).clicked() {
                         open_recover = true;
                     }
                 }
-                ui.add_space(28.0);
-                ui.label(
-                    RichText::new(format!("檔案位置：{}", self.vault_path.display()))
-                        .small()
-                        .weak(),
-                );
+                });
+              }));
+              ui.add_space(16.0);
+              ui.label(
+                  RichText::new(format!("檔案位置：{}", self.vault_path.display()))
+                      .size(11.5)
+                      .color(p.text3),
+              );
+              ui.add_space(16.0);
             });
+          });
         });
         if open_recover {
             self.pw1.zeroize();
@@ -300,70 +352,88 @@ impl App {
         let Some(st) = self.recover.as_mut() else { return };
         let mut back = false;
         let mut submit = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let p = theme::palette(ctx);
+        let dark = ctx.style().visuals.dark_mode;
+        const FW: f32 = 300.0;
+        egui::CentralPanel::default().frame(Frame::none().fill(p.bg2)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.16);
-                ui.heading(RichText::new("忘記主密碼").size(26.0).strong());
-                ui.add_space(12.0);
-                match &st.probe {
-                    Err(e) => {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                    Ok(None) => {
-                        ui.label("這個保險箱沒有設定找回問題，無法提供提示。");
-                        ui.label(RichText::new("解鎖後可到「更多 → 安全設定」補設定。").weak());
-                    }
-                    Ok(Some((rec, _))) => {
-                        ui.label("請回答你設定的找回問題：");
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&rec.question).size(18.0).strong());
-                        ui.add_space(10.0);
-                        let blocked = st.blocked_secs();
-                        let r = ui.add_enabled(
-                            blocked.is_none(),
-                            TextEdit::singleline(&mut st.answer).hint_text("答案（不分大小寫）").desired_width(280.0),
-                        );
-                        if blocked.is_none() && ui.memory(|m| m.focused().is_none()) {
-                            r.request_focus();
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            submit = true;
-                        }
-                        ui.add_space(6.0);
-                        if ui
-                            .add_enabled(blocked.is_none(), egui::Button::new("確認答案").min_size([280.0, 30.0].into()))
-                            .clicked()
-                        {
-                            submit = true;
-                        }
-                        if let Some(secs) = blocked {
-                            ui.colored_label(ui.visuals().warn_fg_color, format!("答錯太多次，請 {secs} 秒後再試"));
-                        }
-                        ui.add_space(12.0);
-                        match &st.result {
-                            Some(Ok((head, tail))) => {
-                                ui.label("答對了！你的主密碼：");
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!("開頭  {head}  ……  結尾  {tail}"))
-                                        .size(22.0)
-                                        .monospace()
-                                        .strong(),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(RichText::new("（只提供前兩碼與後兩碼）").small().weak());
+                ui.add_space((ui.available_height() * 0.12).max(28.0));
+                theme::centered(ui, FW + 66.0, |ui| {
+                    theme::elevated_card(&p, dark).show(ui, |ui| {
+                        ui.set_width(FW);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("忘記主密碼").font(theme::bold(22.0)).color(p.text));
+                            ui.add_space(10.0);
+                            match &st.probe {
+                                Err(e) => {
+                                    ui.label(RichText::new(e).color(p.error));
+                                }
+                                Ok(None) => {
+                                    ui.label("這個保險箱沒有設定找回問題，無法提供提示。");
+                                    ui.label(RichText::new("解鎖後可到「更多 → 安全設定」補設定。").color(p.text2));
+                                }
+                                Ok(Some((rec, _))) => {
+                                    ui.label(RichText::new("請回答你設定的找回問題").color(p.text2));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(&rec.question).font(theme::bold(17.0)).color(p.text));
+                                    ui.add_space(12.0);
+                                    let blocked = st.blocked_secs();
+                                    let r = ui.add_enabled(
+                                        blocked.is_none(),
+                                        TextEdit::singleline(&mut st.answer)
+                                            .hint_text("答案（不分大小寫）")
+                                            .margin(Vec2::new(10.0, 7.0))
+                                            .desired_width(FW),
+                                    );
+                                    if blocked.is_none() && ui.memory(|m| m.focused().is_none()) {
+                                        r.request_focus();
+                                    }
+                                    if blocked.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                                        submit = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    let btn = theme::primary_button("確認答案", &p).min_size(Vec2::new(FW, 36.0));
+                                    if ui.add_enabled(blocked.is_none(), btn).clicked() {
+                                        submit = true;
+                                    }
+                                    if let Some(secs) = blocked {
+                                        ui.label(RichText::new(format!("答錯太多次，請 {secs} 秒後再試")).color(p.warn));
+                                    }
+                                    match &st.result {
+                                        Some(Ok((head, tail))) => {
+                                            ui.add_space(12.0);
+                                            theme::card(&p).show(ui, |ui| {
+                                                ui.set_width(FW - 28.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(6.0);
+                                                    ui.label(RichText::new("答對了！你的主密碼").color(p.success));
+                                                    ui.label(
+                                                        RichText::new(format!("{head} ･･････ {tail}"))
+                                                            .size(24.0)
+                                                            .monospace()
+                                                            .color(p.text),
+                                                    );
+                                                    ui.label(RichText::new("只提供前兩碼與後兩碼").size(12.0).color(p.text2));
+                                                    ui.add_space(6.0);
+                                                });
+                                            });
+                                        }
+                                        Some(Err(e)) => {
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new(e).size(13.0).color(p.error));
+                                        }
+                                        None => {}
+                                    }
+                                }
                             }
-                            Some(Err(e)) => {
-                                ui.colored_label(ui.visuals().error_fg_color, e);
+                            ui.add_space(10.0);
+                            let back_btn = egui::Button::new(RichText::new("‹ 返回解鎖").size(13.0).color(p.accent)).frame(false);
+                            if ui.add(back_btn).clicked() {
+                                back = true;
                             }
-                            None => {}
-                        }
-                    }
-                }
-                ui.add_space(20.0);
-                if ui.button("← 返回解鎖").clicked() {
-                    back = true;
-                }
+                        });
+                    });
+                });
             });
         });
         if submit {
@@ -453,16 +523,18 @@ impl App {
             }
         }
         let total = self.session.as_ref().map_or(0, |s| s.data.entries.len());
+        let p = theme::palette(ctx);
 
         // 上方工具列：搜尋框 + 按鈕
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(6.0);
+        let bar = Frame::none().fill(p.bg).inner_margin(Margin::symmetric(16.0, 10.0));
+        egui::TopBottomPanel::top("toolbar").frame(bar).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("鎖定").on_hover_text("Ctrl+L").clicked() {
+                    if ui.button("🔒 鎖定").on_hover_text("Ctrl+L").clicked() {
                         action = Some(Action::Lock);
                     }
-                    ui.menu_button("更多", |ui| {
+                    ui.menu_button("⚙ 更多", |ui| {
+                        ui.set_min_width(220.0);
                         if ui.button("從 CSV 匯入…").clicked() {
                             action = Some(Action::Import);
                             ui.close_menu();
@@ -478,17 +550,19 @@ impl App {
                         }
                     });
                     if ui
-                        .add_enabled(!editing, egui::Button::new("＋ 新增"))
+                        .add_enabled(!editing, theme::primary_button("＋ 新增", &p))
                         .on_hover_text("Ctrl+N")
                         .clicked()
                     {
                         action = Some(Action::New);
                     }
+                    ui.add_space(4.0);
 
                     let resp = ui.add_sized(
-                        [ui.available_width(), 28.0],
+                        [ui.available_width(), 34.0],
                         TextEdit::singleline(&mut self.search)
-                            .hint_text("搜尋（Ctrl+F）：名稱、帳號、網址、標籤、備註；多個關鍵字用空白分隔"),
+                            .margin(Vec2::new(12.0, 8.0))
+                            .hint_text("🔍  搜尋名稱、帳號、網址、標籤或備註（Ctrl+F，多個關鍵字用空白分隔）"),
                     );
                     if self.focus_search {
                         resp.request_focus();
@@ -523,55 +597,56 @@ impl App {
                     }
                 });
             });
-            ui.add_space(6.0);
         });
 
         // 下方狀態列
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        let status_bar = Frame::none().fill(p.bg2).inner_margin(Margin::symmetric(16.0, 5.0));
+        egui::TopBottomPanel::bottom("status").frame(status_bar).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(st) = &self.status {
                     if st.at.elapsed() < STATUS_TTL {
-                        let color = if st.error { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-                        ui.colored_label(color, &st.text);
+                        let color = if st.error { p.error } else { p.success };
+                        ui.label(RichText::new("●").size(10.0).color(color));
+                        ui.label(RichText::new(&st.text).size(13.0).color(p.text));
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new("Enter 複製密碼 · ↑↓ 切換 · Esc 清除搜尋 · 雙擊複製密碼 · 閒置 5 分鐘自動鎖定")
-                            .small()
-                            .weak(),
+                            .size(11.5)
+                            .color(p.text3),
                     );
                 });
             });
         });
 
         // 左側清單
+        let side = Frame::none().fill(p.bg2).inner_margin(Margin { left: 10.0, right: 10.0, top: 12.0, bottom: 8.0 });
         egui::SidePanel::left("list")
+            .frame(side)
             .resizable(true)
-            .default_width(300.0)
-            .width_range(200.0..=520.0)
+            .default_width(290.0)
+            .width_range(210.0..=520.0)
             .show(ctx, |ui| {
-                ui.add_space(4.0);
                 let summary = if self.search.trim().is_empty() {
-                    format!("共 {total} 筆")
+                    format!("全部項目 · {total}")
                 } else {
-                    format!("符合 {} / {total} 筆", ids.len())
+                    format!("搜尋結果 · {} / {total}", ids.len())
                 };
-                ui.label(RichText::new(summary).weak());
-                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(summary).size(12.5).color(p.text2));
+                });
+                ui.add_space(2.0);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     let Some(session) = self.session.as_ref() else { return };
-                    ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_enabled_ui(!editing, |ui| {
                         for &id in &ids {
                             let Some(e) = session.find(id) else { continue };
                             let is_sel = self.selected == Some(id);
                             let title = if e.title.is_empty() { "(未命名)" } else { e.title.as_str() };
-                            let text = if e.username.is_empty() {
-                                title.to_string()
-                            } else {
-                                format!("{title}\n{}", e.username)
-                            };
-                            let resp = ui.add_enabled(!editing, egui::SelectableLabel::new(is_sel, text));
+                            let resp = theme::list_row(ui, is_sel, title, &e.username, &p);
                             if is_sel && self.scroll_to_selected {
                                 resp.scroll_to_me(Some(Align::Center));
                                 self.scroll_to_selected = false;
@@ -587,14 +662,17 @@ impl App {
             });
 
         // 右側內容：編輯表單 / 詳細資料 / 空狀態
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(d) = self.draft.as_mut() {
-                edit_form(ui, d, &mut self.show_pw, &mut action);
-            } else if let Some(e) = self.selected.and_then(|id| self.session.as_ref().and_then(|s| s.find(id))) {
-                detail_view(ui, e, &mut self.show_pw, &mut self.confirm_delete, &mut action);
-            } else {
-                empty_view(ui, total, &mut action);
-            }
+        let content = Frame::none().fill(p.bg).inner_margin(Margin { left: 28.0, right: 28.0, top: 22.0, bottom: 12.0 });
+        egui::CentralPanel::default().frame(content).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(d) = self.draft.as_mut() {
+                    edit_form(ui, d, &mut self.show_pw, &mut action);
+                } else if let Some(e) = self.selected.and_then(|id| self.session.as_ref().and_then(|s| s.find(id))) {
+                    detail_view(ui, e, &mut self.show_pw, &mut self.confirm_delete, &mut action);
+                } else {
+                    empty_view(ui, total, &self.logo, &mut action);
+                }
+            });
         });
 
         // 對話框：安全設定（主密碼／找回問題）
@@ -632,14 +710,17 @@ impl App {
                         form.ascii_warn = true;
                     }
                     if form.ascii_warn {
-                        ui.colored_label(ui.visuals().warn_fg_color, "主密碼只能用英文、數字與符號");
+                        ui.label(RichText::new("主密碼只能用英文、數字與符號").size(13.0).color(p.warn));
                     }
                     if let Some(err) = &form.error {
-                        ui.colored_label(ui.visuals().error_fg_color, err);
+                        ui.label(RichText::new(err).size(13.0).color(p.error));
                     }
-                    ui.label(RichText::new("注意：backups 資料夾裡的舊備份仍是舊主密碼與舊找回問題。").small().weak());
-                    ui.add_space(6.0);
-                    if ui.button("儲存設定").clicked() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("注意：backups 資料夾裡的舊備份仍是舊主密碼與舊找回問題。").size(12.0).color(p.text2),
+                    );
+                    ui.add_space(8.0);
+                    if ui.add(theme::primary_button("儲存設定", &p).min_size(Vec2::new(120.0, 32.0))).clicked() {
                         action = Some(Action::SubmitSecurity);
                     }
                 });
@@ -658,11 +739,12 @@ impl App {
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label("匯出的 CSV「沒有加密」，任何人拿到都能看到所有密碼。");
-                    ui.label("建議只在緊急備份或搬家時使用，用完立刻刪除或存到安全的地方。");
-                    ui.add_space(8.0);
+                    ui.set_max_width(420.0);
+                    ui.label(RichText::new("⚠ 匯出的 CSV 沒有加密，任何人拿到都能看到所有密碼。").color(p.warn));
+                    ui.label(RichText::new("建議只在緊急備份或搬家時使用，用完立刻刪除或存到安全的地方。").color(p.text2));
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("我了解，選擇存檔位置…").clicked() {
+                        if ui.add(theme::danger_button("我了解，選擇存檔位置…", &p)).clicked() {
                             action = Some(Action::DoExport);
                         }
                         if ui.button("取消").clicked() {
@@ -951,51 +1033,73 @@ impl Drop for App {
 // ───────────────────────── 畫面元件 ─────────────────────────
 
 fn edit_form(ui: &mut egui::Ui, d: &mut Entry, show_pw: &mut bool, action: &mut Option<Action>) {
-    ui.add_space(8.0);
-    ui.heading(if d.id == 0 { "新增帳號" } else { "編輯帳號" });
-    ui.add_space(10.0);
-    let w = (ui.available_width() - 90.0).max(220.0);
-    egui::Grid::new("edit_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-        ui.label("名稱 *");
-        ui.add(TextEdit::singleline(&mut d.title).hint_text("例如：Zendesk 後台").desired_width(w));
-        ui.end_row();
+    let p = theme::palette(ui.ctx());
+    ui.label(RichText::new(if d.id == 0 { "新增帳號" } else { "編輯帳號" }).font(theme::bold(22.0)).color(p.text));
+    ui.add_space(14.0);
 
-        ui.label("網址");
-        ui.add(TextEdit::singleline(&mut d.url).hint_text("https://…").desired_width(w));
-        ui.end_row();
-
-        ui.label("帳號");
-        ui.add(TextEdit::singleline(&mut d.username).desired_width(w));
-        ui.end_row();
-
-        ui.label("密碼");
+    fn field(text: &mut String) -> TextEdit<'_> {
+        TextEdit::singleline(text).margin(Vec2::new(10.0, 6.0))
+    }
+    let label_w = 56.0;
+    let row = |ui: &mut egui::Ui, label: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
         ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut d.password).password(!*show_pw).desired_width((w - 120.0).max(120.0)));
-            if ui.button(if *show_pw { "隱藏" } else { "顯示" }).clicked() {
-                *show_pw = !*show_pw;
-            }
-            if ui.button("產生").on_hover_text("產生 20 字元隨機密碼").clicked() {
-                d.password.zeroize();
-                d.password = vault::generate_password(20);
-                *show_pw = true;
-            }
+            ui.add_sized([label_w, 30.0], egui::Label::new(RichText::new(label).color(p.text2)));
+            body(ui);
         });
-        ui.end_row();
+    };
 
-        ui.label("標籤");
-        ui.add(TextEdit::singleline(&mut d.tags).hint_text("用空白或逗號分隔，例如：客服 正式環境").desired_width(w));
-        ui.end_row();
-
-        ui.label("備註");
-        ui.add(TextEdit::multiline(&mut d.notes).desired_rows(6).desired_width(w));
-        ui.end_row();
+    theme::card(&p).inner_margin(Margin::symmetric(14.0, 12.0)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // 卡片裡的輸入框用主背景色，才看得出欄位範圍
+        ui.visuals_mut().extreme_bg_color = p.bg;
+        let w = (ui.available_width() - label_w - 8.0).max(200.0);
+        row(ui, "名稱 *", &mut |ui| {
+            ui.add(field(&mut d.title).hint_text("例如：Zendesk 後台").desired_width(w));
+        });
+        row(ui, "網址", &mut |ui| {
+            ui.add(field(&mut d.url).hint_text("https://…").desired_width(w));
+        });
+        row(ui, "帳號", &mut |ui| {
+            ui.add(field(&mut d.username).desired_width(w));
+        });
+        row(ui, "密碼", &mut |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(theme::small_button("產生")).on_hover_text("產生 20 字元隨機密碼").clicked() {
+                    d.password.zeroize();
+                    d.password = vault::generate_password(20);
+                    *show_pw = true;
+                }
+                if ui.add(theme::small_button(if *show_pw { "隱藏" } else { "顯示" })).clicked() {
+                    *show_pw = !*show_pw;
+                }
+                ui.add(
+                    field(&mut d.password)
+                        .password(!*show_pw)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width()),
+                );
+            });
+        });
+        row(ui, "標籤", &mut |ui| {
+            ui.add(field(&mut d.tags).hint_text("用空白或逗號分隔，例如：客服 正式環境").desired_width(w));
+        });
+        ui.horizontal_top(|ui| {
+            ui.add_sized([label_w, 30.0], egui::Label::new(RichText::new("備註").color(p.text2)));
+            ui.add(
+                TextEdit::multiline(&mut d.notes)
+                    .margin(Vec2::new(10.0, 6.0))
+                    .desired_rows(5)
+                    .desired_width(w),
+            );
+        });
     });
-    ui.add_space(12.0);
+
+    ui.add_space(16.0);
     ui.horizontal(|ui| {
-        if ui.button("儲存（Ctrl+S）").clicked() {
+        if ui.add(theme::primary_button("儲存", &p).min_size(Vec2::new(96.0, 34.0))).on_hover_text("Ctrl+S").clicked() {
             *action = Some(Action::SaveDraft);
         }
-        if ui.button("取消").clicked() {
+        if ui.add(egui::Button::new("取消").min_size(Vec2::new(80.0, 34.0))).clicked() {
             *action = Some(Action::CancelDraft);
         }
     });
@@ -1008,122 +1112,202 @@ fn detail_view(
     confirm_delete: &mut bool,
     action: &mut Option<Action>,
 ) {
-    ui.add_space(8.0);
-    ui.heading(if e.title.is_empty() { "(未命名)" } else { e.title.as_str() });
+    let p = theme::palette(ui.ctx());
+    let title = if e.title.is_empty() { "(未命名)" } else { e.title.as_str() };
     let tags: Vec<&str> = e
         .tags
         .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
         .filter(|t| !t.is_empty())
         .collect();
-    if !tags.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for t in tags {
-                ui.label(RichText::new(format!("#{t}")).small().color(ui.visuals().hyperlink_color));
+
+    // 標題區：頭像 + 名稱 + 標籤
+    ui.horizontal(|ui| {
+        theme::avatar(ui, title, 52.0);
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.add_space(if tags.is_empty() { 12.0 } else { 2.0 });
+            ui.label(RichText::new(title).font(theme::bold(22.0)).color(p.text));
+            if !tags.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for t in &tags {
+                        theme::tag_chip(ui, t, &p);
+                    }
+                });
             }
         });
-    }
-    ui.add_space(10.0);
+    });
+    ui.add_space(18.0);
 
     // 快速操作列：選取後不用進編輯就能複製／顯示；horizontal_wrapped 在窄視窗會自動換行，不會被切掉
     ui.horizontal_wrapped(|ui| {
-        let pw_btn = egui::Button::new(RichText::new("🔑 複製密碼").strong()).min_size(egui::vec2(110.0, 30.0));
+        let size = Vec2::new(0.0, 34.0);
+        let pw_btn = theme::primary_button("🔑  複製密碼", &p).min_size(Vec2::new(120.0, 34.0));
         if ui.add_enabled(!e.password.is_empty(), pw_btn).on_hover_text("30 秒後自動清除剪貼簿").clicked() {
             *action = Some(Action::Copy(e.id, Field::Password));
         }
-        let user_btn = egui::Button::new("👤 複製帳號").min_size(egui::vec2(100.0, 30.0));
-        if ui.add_enabled(!e.username.is_empty(), user_btn).clicked() {
+        if ui.add_enabled(!e.username.is_empty(), egui::Button::new("👤  複製帳號").min_size(size)).clicked() {
             *action = Some(Action::Copy(e.id, Field::Username));
         }
-        let eye = if *show_pw { "🙈 隱藏密碼" } else { "👁 顯示密碼" };
-        if ui.add(egui::Button::new(eye).min_size(egui::vec2(100.0, 30.0))).clicked() {
+        let eye = if *show_pw { "🙈  隱藏密碼" } else { "👁  顯示密碼" };
+        if ui.add(egui::Button::new(eye).min_size(size)).clicked() {
             *show_pw = !*show_pw;
         }
     });
-    ui.add_space(12.0);
+    ui.add_space(18.0);
 
-    // 每列：標籤在左、按鈕靠右先排、欄位吃剩下的寬度 → 視窗再窄按鈕也看得到
-    let row = |ui: &mut egui::Ui, label: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
-        ui.horizontal(|ui| {
-            ui.add_sized([40.0, 24.0], egui::Label::new(label));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| body(ui));
-        });
-        ui.add_space(6.0);
+    // 欄位卡片：標籤在左、按鈕靠右先排、欄位吃剩下的寬度 → 視窗再窄按鈕也看得到。
+    // 內容區太窄時改成兩行：「標籤 + 按鈕」一行、值在下一行，避免值被擠到看不見。
+    let narrow = ui.available_width() < 470.0;
+    let shown = *show_pw;
+    let row = |ui: &mut egui::Ui,
+               label: &str,
+               buttons: &mut dyn FnMut(&mut egui::Ui),
+               value: &mut dyn FnMut(&mut egui::Ui)| {
+        if narrow {
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                ui.label(RichText::new(label).color(p.text2));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| buttons(ui));
+            });
+            value(ui);
+            ui.add_space(4.0);
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(38.0);
+                ui.add_sized([48.0, 24.0], egui::Label::new(RichText::new(label).color(p.text2)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    buttons(ui);
+                    value(ui);
+                });
+            });
+        }
     };
+    // 唯讀欄位：無外框，看起來像文字但可以選取
+    fn value<'t>(text: &'t mut &str) -> TextEdit<'t> {
+        TextEdit::singleline(text).frame(false).margin(Vec2::new(4.0, 2.0))
+    }
 
-    row(ui, "帳號", &mut |ui| {
-        copy_button(ui, action, e.id, Field::Username, !e.username.is_empty());
-        ui.add(TextEdit::singleline(&mut e.username.as_str()).desired_width(ui.available_width()));
-    });
-    row(ui, "密碼", &mut |ui| {
-        if ui.button(if *show_pw { "隱藏" } else { "顯示" }).clicked() {
+    theme::card(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        row(
+            ui,
+            "帳號",
+            &mut |ui| copy_button(ui, action, e.id, Field::Username, !e.username.is_empty()),
+            &mut |ui| {
+                let mut v = e.username.as_str();
+                ui.add(value(&mut v).desired_width(ui.available_width()));
+            },
+        );
+        theme::hairline(ui);
+        let mut toggle = false;
+        row(
+            ui,
+            "密碼",
+            &mut |ui| {
+                if ui.add(theme::small_button(if shown { "隱藏" } else { "顯示" })).clicked() {
+                    toggle = true;
+                }
+                copy_button(ui, action, e.id, Field::Password, !e.password.is_empty());
+            },
+            &mut |ui| {
+                let mut v = e.password.as_str();
+                ui.add(
+                    value(&mut v)
+                        .password(!shown)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(ui.available_width()),
+                );
+            },
+        );
+        if toggle {
             *show_pw = !*show_pw;
         }
-        copy_button(ui, action, e.id, Field::Password, !e.password.is_empty());
-        ui.add(
-            TextEdit::singleline(&mut e.password.as_str())
-                .password(!*show_pw)
-                .font(egui::TextStyle::Monospace)
-                .desired_width(ui.available_width()),
+        theme::hairline(ui);
+        row(
+            ui,
+            "網址",
+            &mut |ui| {
+                // 網址用唯讀欄位顯示（太長會被裁切而不是壓到按鈕），可開啟的另給「開啟」鈕
+                if e.url.starts_with("http://") || e.url.starts_with("https://") {
+                    if ui.add(theme::small_button("開啟")).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(e.url.as_str()));
+                    }
+                }
+                copy_button(ui, action, e.id, Field::Url, !e.url.is_empty());
+            },
+            &mut |ui| {
+                let mut v = e.url.as_str();
+                let color = if e.url.is_empty() { p.text3 } else { p.accent };
+                ui.add(value(&mut v).text_color(color).hint_text("—").desired_width(ui.available_width()));
+            },
         );
-    });
-    row(ui, "網址", &mut |ui| {
-        // 網址用唯讀欄位顯示（太長會被裁切而不是壓到按鈕），可開啟的另給「開啟」鈕
-        if e.url.starts_with("http://") || e.url.starts_with("https://") {
-            if ui.button("開啟").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(e.url.as_str()));
-            }
-        }
-        copy_button(ui, action, e.id, Field::Url, !e.url.is_empty());
-        ui.add(TextEdit::singleline(&mut e.url.as_str()).desired_width(ui.available_width()));
     });
 
     if !e.notes.is_empty() {
-        ui.add_space(12.0);
-        ui.label("備註");
-        ui.add(TextEdit::multiline(&mut e.notes.as_str()).desired_rows(4).desired_width(f32::INFINITY));
+        ui.add_space(16.0);
+        theme::section_label(ui, "備註", &p);
+        theme::card(&p).inner_margin(Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut v = e.notes.as_str();
+            ui.add(TextEdit::multiline(&mut v).frame(false).desired_rows(3).desired_width(f32::INFINITY));
+        });
     }
 
-    ui.add_space(18.0);
+    ui.add_space(22.0);
     ui.horizontal(|ui| {
-        if ui.button("編輯").clicked() {
+        if ui.add(egui::Button::new("✏  編輯").min_size(Vec2::new(80.0, 32.0))).clicked() {
             *action = Some(Action::Edit(e.id));
         }
         if *confirm_delete {
-            ui.colored_label(ui.visuals().error_fg_color, "確定要刪除這筆嗎？");
-            if ui.button("確定刪除").clicked() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("確定要刪除這筆嗎？").color(p.error));
+            if ui.add(theme::danger_button("確定刪除", &p).min_size(Vec2::new(0.0, 32.0))).clicked() {
                 *action = Some(Action::Delete(e.id));
             }
-            if ui.button("取消").clicked() {
+            if ui.add(egui::Button::new("取消").min_size(Vec2::new(0.0, 32.0))).clicked() {
                 *confirm_delete = false;
             }
-        } else if ui.button("刪除").clicked() {
-            *confirm_delete = true;
+        } else {
+            let del = egui::Button::new(RichText::new("🗑  刪除").color(p.error)).min_size(Vec2::new(80.0, 32.0));
+            if ui.add(del).clicked() {
+                *confirm_delete = true;
+            }
         }
     });
 }
 
-fn empty_view(ui: &mut egui::Ui, total: usize, action: &mut Option<Action>) {
+fn empty_view(ui: &mut egui::Ui, total: usize, logo: &egui::TextureHandle, action: &mut Option<Action>) {
+    let p = theme::palette(ui.ctx());
     ui.vertical_centered(|ui| {
-        ui.add_space(80.0);
+        ui.add_space((ui.available_height() * 0.18).max(40.0));
         if total == 0 {
-            ui.label("保險箱還是空的。");
-            ui.add_space(8.0);
-            if ui.button("＋ 新增第一筆").clicked() {
+            ui.add(egui::Image::new((logo.id(), Vec2::splat(64.0))));
+            ui.add_space(10.0);
+            ui.label(RichText::new("保險箱還是空的").font(theme::bold(20.0)).color(p.text));
+            ui.add_space(2.0);
+            ui.label(RichText::new("新增第一筆帳號，或從 CSV 一次匯入").color(p.text2));
+            ui.add_space(14.0);
+            if ui.add(theme::primary_button("＋ 新增第一筆", &p).min_size(Vec2::new(150.0, 36.0))).clicked() {
                 *action = Some(Action::New);
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("或從右上角「更多 → 從 CSV 匯入」一次匯入").weak());
+            ui.label(RichText::new("匯入：右上角「⚙ 更多 → 從 CSV 匯入」").size(12.5).color(p.text3));
         } else {
-            ui.label(RichText::new("沒有符合的結果").weak());
+            ui.label(RichText::new("🔍").size(40.0).color(p.text3));
+            ui.add_space(6.0);
+            ui.label(RichText::new("沒有符合的結果").font(theme::bold(18.0)).color(p.text));
+            ui.label(RichText::new("換個關鍵字試試，或按 Esc 清除搜尋").color(p.text2));
         }
     });
 }
 
 fn copy_button(ui: &mut egui::Ui, action: &mut Option<Action>, id: u64, field: Field, enabled: bool) {
-    if ui.add_enabled(enabled, egui::Button::new("複製")).clicked() {
+    if ui.add_enabled(enabled, theme::small_button("複製")).clicked() {
         *action = Some(Action::Copy(id, field));
     }
 }
+
 
 // ───────────────────────── 工具函式 ─────────────────────────
 
@@ -1132,7 +1316,13 @@ fn copy_button(ui: &mut egui::Ui, action: &mut Option<Action>, id: u64, field: F
 /// 2. 再過濾掉非 ASCII 可列印字元當作保險
 /// 回傳 (Response, 是否有字元被過濾掉)
 fn password_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> (egui::Response, bool) {
-    let resp = ui.add(TextEdit::singleline(text).password(true).hint_text(hint).desired_width(width));
+    let resp = ui.add(
+        TextEdit::singleline(text)
+            .password(true)
+            .hint_text(hint)
+            .margin(Vec2::new(10.0, 7.0))
+            .desired_width(width),
+    );
     if resp.has_focus() {
         // egui-winit 看到 ime == None 時會呼叫 set_ime_allowed(false)，把視窗的 IME 關掉
         ui.ctx().output_mut(|o| o.ime = None);
@@ -1193,25 +1383,4 @@ fn default_vault_path() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("vault.dat")))
         .unwrap_or_else(|| PathBuf::from("vault.dat"))
-}
-
-/// egui 內建字型沒有中文，載入 Windows 內建的微軟正黑體當備援字型。
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\msjh.ttc",
-        r"C:\Windows\Fonts\msjh.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\mingliu.ttc",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push("cjk".to_owned());
-            }
-            break;
-        }
-    }
-    ctx.set_fonts(fonts);
 }
