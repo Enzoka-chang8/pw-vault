@@ -27,9 +27,15 @@ try {
     $exe = Join-Path $tmp 'pw-vault.exe'
     $sig = Join-Path $tmp 'latest.minisig'
     Write-Host "下載 $tag 的 exe…"
-    $ProgressPreference = 'SilentlyContinue'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest "https://github.com/Enzoka-chang8/pw-vault/releases/download/$tag/pw-vault.exe" -OutFile $exe -UseBasicParsing
+    # GitHub 下載偶爾會很慢或斷線：停住 20 秒就重連，並從斷掉的地方續傳
+    $url = "https://github.com/Enzoka-chang8/pw-vault/releases/download/$tag/pw-vault.exe"
+    $done = $false
+    for ($i = 1; $i -le 15 -and -not $done; $i++) {
+        curl.exe -fL --progress-bar -C - --connect-timeout 15 --speed-time 20 --speed-limit 1000 -o $exe $url
+        $done = $LASTEXITCODE -eq 0
+        if (-not $done) { Write-Host "連線中斷，重試（$i/15）…"; Start-Sleep 2 }
+    }
+    if (-not $done) { throw '下載失敗，請稍後再試' }
     $actual = (Get-Item $exe).VersionInfo.FileVersion
     if ($actual -ne $Version) { throw "exe 的版本是 $actual，不是 $Version" }
 
