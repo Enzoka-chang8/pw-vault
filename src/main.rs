@@ -3,6 +3,7 @@
 
 mod app;
 mod theme;
+mod update;
 mod vault;
 
 use eframe::egui;

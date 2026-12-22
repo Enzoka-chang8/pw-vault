@@ -307,6 +307,34 @@ pub fn section_label(ui: &mut egui::Ui, text: &str, p: &Palette) {
     ui.label(egui::RichText::new(text).size(12.5).color(p.text2));
 }
 
+/// 對話框標題列：小標題 + 右側關閉鈕。回傳是否按了關閉。
+pub fn dialog_header(ui: &mut egui::Ui, title: &str, p: &Palette) -> bool {
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).font(bold(16.0)).color(p.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let x = egui::Button::new(egui::RichText::new("×").size(20.0).color(p.text2)).frame(false);
+            close = ui.add(x).on_hover_text("關閉").clicked();
+        });
+    });
+    close
+}
+
+/// 可移除的標籤膠囊（編輯表單用），點一下移除
+pub fn removable_chip(ui: &mut egui::Ui, text: &str, p: &Palette) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.add(
+            egui::Button::new(egui::RichText::new(format!("{text}  ×")).size(13.0).color(p.accent))
+                .fill(p.accent_soft)
+                .rounding(Rounding::same(99.0)),
+        )
+        .on_hover_text("點一下移除")
+    })
+    .inner
+}
+
 /// 標籤膠囊
 pub fn tag_chip(ui: &mut egui::Ui, text: &str, p: &Palette) {
     egui::Frame::none()

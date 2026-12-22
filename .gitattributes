@@ -1,0 +1,3 @@
+# 簽章與公鑰不可轉換換行字元
+*.minisig -text
+*.pub -text

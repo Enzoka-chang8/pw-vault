@@ -11,6 +11,9 @@ backups/
 *.csv
 !templates/*.csv
 
+# 更新簽章用的私鑰：絕對不要提交
+*.key
+
 # 編輯器／系統檔
 .vscode/
 .idea/

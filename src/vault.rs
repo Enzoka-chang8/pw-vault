@@ -428,26 +428,70 @@ fn backup(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 產生隨機密碼（排除易混淆字元 0/O、1/l/I）。
-pub fn generate_password(len: usize) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+?";
-    let limit = 256 - (256 % CHARS.len()); // 拒絕取樣，避免偏差
-    let mut out = String::with_capacity(len);
-    let mut buf = Zeroizing::new([0u8; 64]);
-    while out.len() < len {
-        if random_bytes(&mut buf[..]).is_err() {
-            break;
+/// 隨機密碼的產生規則。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PasswordRules {
+    pub len: usize,
+    pub upper: bool,
+    pub lower: bool,
+    pub digits: bool,
+    pub symbols: bool,
+}
+
+impl Default for PasswordRules {
+    fn default() -> Self {
+        Self { len: 20, upper: true, lower: true, digits: true, symbols: true }
+    }
+}
+
+impl PasswordRules {
+    pub const MIN_LEN: usize = 4;
+    pub const MAX_LEN: usize = 128;
+
+    /// 勾選的字元種類。已排除容易看錯的 I、O、l、0、1。
+    fn sets(&self) -> Vec<&'static [u8]> {
+        let all: [(bool, &'static [u8]); 4] = [
+            (self.upper, b"ABCDEFGHJKLMNPQRSTUVWXYZ"),
+            (self.lower, b"abcdefghijkmnopqrstuvwxyz"),
+            (self.digits, b"23456789"),
+            (self.symbols, b"!@#$%^&*-_=+?"),
+        ];
+        all.into_iter().filter(|(on, _)| *on).map(|(_, set)| set).collect()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(Self::MIN_LEN..=Self::MAX_LEN).contains(&self.len) {
+            return Err(format!("位數請輸入 {} 到 {}", Self::MIN_LEN, Self::MAX_LEN));
         }
-        for &b in buf.iter() {
-            if out.len() >= len {
-                break;
+        if self.sets().is_empty() {
+            return Err("請至少勾選一種字元".into());
+        }
+        Ok(())
+    }
+}
+
+/// 依規則產生隨機密碼，每個勾選的種類至少出現一次。
+pub fn generate_password(rules: &PasswordRules) -> Result<String, String> {
+    rules.validate()?;
+    let sets = rules.sets();
+    let chars = sets.concat();
+    let limit = 256 - (256 % chars.len()); // 拒絕取樣，避免偏差
+    let mut buf = Zeroizing::new([0u8; 64]);
+    loop {
+        let mut out = Zeroizing::new(String::with_capacity(rules.len));
+        while out.len() < rules.len {
+            random_bytes(&mut buf[..])?;
+            for &b in buf.iter() {
+                if out.len() < rules.len && (b as usize) < limit {
+                    out.push(chars[b as usize % chars.len()] as char);
+                }
             }
-            if (b as usize) < limit {
-                out.push(CHARS[b as usize % CHARS.len()] as char);
-            }
+        }
+        // 缺少某個種類就整組重抽；不用「補一個字元」的做法，才不會讓分布產生偏差
+        if sets.iter().all(|set| out.bytes().any(|b| set.contains(&b))) {
+            return Ok(std::mem::take(&mut *out));
         }
     }
-    out
 }
 
 /// 從 CSV 匯入（需 UTF-8；第一列為欄位名稱，中英文欄名皆可）。
@@ -673,9 +717,42 @@ mod tests {
 
     #[test]
     fn password_generator() {
-        let a = generate_password(20);
-        let b = generate_password(20);
-        assert_eq!(a.chars().count(), 20);
+        let rules = PasswordRules::default();
+        let a = generate_password(&rules).unwrap();
+        let b = generate_password(&rules).unwrap();
+        assert_eq!(a.len(), 20);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn password_generator_follows_rules() {
+        // 16 種勾選組合 × 最短、一般、最長
+        for mask in 0..16u8 {
+            for len in [PasswordRules::MIN_LEN, 12, PasswordRules::MAX_LEN] {
+                let r = PasswordRules {
+                    len,
+                    upper: mask & 1 != 0,
+                    lower: mask & 2 != 0,
+                    digits: mask & 4 != 0,
+                    symbols: mask & 8 != 0,
+                };
+                if mask == 0 {
+                    assert!(generate_password(&r).is_err());
+                    continue;
+                }
+                for _ in 0..20 {
+                    let pw = generate_password(&r).unwrap();
+                    assert_eq!(pw.len(), len);
+                    // 有勾選的一定出現，沒勾選的一定不出現
+                    assert_eq!(pw.chars().any(|c| c.is_ascii_uppercase()), r.upper);
+                    assert_eq!(pw.chars().any(|c| c.is_ascii_lowercase()), r.lower);
+                    assert_eq!(pw.chars().any(|c| c.is_ascii_digit()), r.digits);
+                    assert_eq!(pw.chars().any(|c| c.is_ascii_punctuation()), r.symbols);
+                }
+            }
+        }
+        for len in [0, PasswordRules::MIN_LEN - 1, PasswordRules::MAX_LEN + 1] {
+            assert!(generate_password(&PasswordRules { len, ..Default::default() }).is_err());
+        }
     }
 }

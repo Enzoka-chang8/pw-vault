@@ -23,8 +23,11 @@
 | 複製密碼 | 選取項目後按「複製密碼」，或在搜尋框按 Enter、在清單上雙擊。30 秒後自動清除剪貼簿，也不會進入 Win+V 歷程 |
 | 顯示密碼 | 選取項目後按「顯示密碼」，不用進入編輯 |
 | 新增 / 儲存 | Ctrl+N / Ctrl+S |
+| 標籤 | 輸入後按 Enter 新增，點標籤上的 × 移除 |
+| 產生密碼 | 新增或編輯時按密碼欄旁的「產生…」，輸入位數（4～128）並勾選大寫、小寫、數字、特殊符號 |
 | 鎖定 | Ctrl+L；閒置 5 分鐘也會自動鎖定 |
 | 匯入 | 更多 → 從 CSV 匯入（見下方範本說明） |
+| 更新版本 | 更多 → 檢查更新 |
 
 介面會跟隨 Windows 的淺色／深色模式自動切換。
 
@@ -65,6 +68,8 @@
 - 加密：**XChaCha20-Poly1305**，主密碼錯誤或檔案被竄改都會拒絕開啟
 - 明碼只存在記憶體中，鎖定或關閉時會清零
 - 存檔時先寫暫存檔再改名，避免寫到一半損毀
+- 只有按下「檢查更新」時才會連線到 GitHub，不會在背景連網，也不會傳送保險箱的任何內容
+- 更新檔必須通過**數位簽章驗證**才會安裝。私鑰由發佈者離線保管，不在 GitHub 上
 
 ## 開發
 
@@ -75,7 +80,13 @@ cargo test
 cargo build --release
 ```
 
-推送 `v` 開頭的 tag 時，GitHub Actions 會自動測試、編譯並發佈到 Releases。
+推送 `v` 開頭的 tag 時，GitHub Actions 會自動測試、編譯並發佈到 Releases。發佈後在本機簽章，使用者才會在「檢查更新」看到新版：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\sign-release.ps1 1.2.0
+```
+
+簽章金鑰由 `tools/new-key.ps1` 產生，需要先安裝 `rsign2`（`cargo install rsign2 --locked`）。
 
 程式 icon 由 `assets/make_icon.ps1` 產生（`assets/icon.ico` 嵌入 exe、`assets/icon.png` 用於視窗），修改後重新執行該腳本即可。
 

@@ -5,7 +5,8 @@ use eframe::egui::{self, Align, Align2, Frame, Key, Layout, Margin, Modifiers, R
 use zeroize::Zeroize;
 
 use crate::theme;
-use crate::vault::{self, Entry, Session};
+use crate::update;
+use crate::vault::{self, Entry, PasswordRules, Session};
 
 const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
 const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
@@ -33,6 +34,11 @@ enum Action {
     DoExport,
     OpenSecurity,
     SubmitSecurity,
+    OpenGenerator,
+    Generate,
+    CheckUpdate,
+    InstallUpdate(update::Offer),
+    Restart(PathBuf),
 }
 
 /// 「安全設定」對話框：修改主密碼及／或找回問題。
@@ -53,6 +59,24 @@ impl Drop for SecurityForm {
         self.new1.zeroize();
         self.new2.zeroize();
         self.answer.zeroize();
+    }
+}
+
+/// 「產生密碼」對話框。位數用文字存放，輸入到一半（例如空白）時才不會被強制改掉。
+struct GeneratorForm {
+    len: String,
+    rules: PasswordRules,
+    focus: bool,
+}
+
+impl GeneratorForm {
+    fn new(rules: PasswordRules) -> Self {
+        Self { len: rules.len.to_string(), rules, focus: true }
+    }
+
+    fn rules(&self) -> Result<PasswordRules, String> {
+        let rules = PasswordRules { len: self.len.parse().unwrap_or(0), ..self.rules };
+        rules.validate().map(|()| rules)
     }
 }
 
@@ -126,10 +150,18 @@ pub struct App {
     search: String,
     selected: Option<u64>,
     draft: Option<Entry>,
+    /// 編輯表單裡還沒按 Enter 的標籤文字
+    tag_input: String,
     show_pw: bool,
     confirm_delete: bool,
     confirm_export: bool,
     security: Option<SecurityForm>,
+    generator: Option<GeneratorForm>,
+    /// 「版本更新」對話框；None 表示沒有開啟
+    updater: Option<update::State>,
+    ctx: egui::Context,
+    /// 上次使用的產生規則，下次開啟對話框時沿用（只在程式執行期間記住）
+    gen_rules: PasswordRules,
     last_activity: Instant,
     focus_search: bool,
     scroll_to_selected: bool,
@@ -162,10 +194,15 @@ impl App {
             search: String::new(),
             selected: None,
             draft: None,
+            tag_input: String::new(),
             show_pw: false,
             confirm_delete: false,
             confirm_export: false,
             security: None,
+            generator: None,
+            updater: None,
+            ctx: cc.egui_ctx.clone(),
+            gen_rules: PasswordRules::default(),
             last_activity: Instant::now(),
             focus_search: false,
             scroll_to_selected: false,
@@ -179,9 +216,19 @@ impl App {
                 if let Ok(s) = Session::open(app.vault_path.clone(), &pw) {
                     let first = s.data.entries.first().map(|e| e.id);
                     app.session = Some(s);
-                    // PWV_DEV_SCREEN=edit：直接開啟第一筆的編輯畫面
-                    if let (Ok("edit"), Some(id)) = (std::env::var("PWV_DEV_SCREEN").as_deref(), first) {
+                    // PWV_DEV_SCREEN=edit／generate／security／export：直接開啟編輯畫面或各對話框
+                    let screen = std::env::var("PWV_DEV_SCREEN").unwrap_or_default();
+                    match screen.as_str() {
+                        "security" => app.handle(Action::OpenSecurity),
+                        "export" => app.handle(Action::AskExport),
+                        other => app.updater = update::State::sample(other),
+                    }
+                    if let ("edit" | "generate", Some(id)) = (screen.as_str(), first) {
                         app.handle(Action::Edit(id));
+                        if screen == "generate" {
+                            app.gen_rules.symbols = false; // 同時看得到勾選與未勾選的樣子
+                            app.handle(Action::OpenGenerator);
+                        }
                     }
                 }
             }
@@ -548,6 +595,11 @@ impl App {
                             action = Some(Action::OpenSecurity);
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if ui.button("檢查更新…").clicked() {
+                            action = Some(Action::CheckUpdate);
+                            ui.close_menu();
+                        }
                     });
                     if ui
                         .add_enabled(!editing, theme::primary_button("＋ 新增", &p))
@@ -666,7 +718,7 @@ impl App {
         egui::CentralPanel::default().frame(content).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if let Some(d) = self.draft.as_mut() {
-                    edit_form(ui, d, &mut self.show_pw, &mut action);
+                    edit_form(ui, d, &mut self.tag_input, &mut self.show_pw, &mut action);
                 } else if let Some(e) = self.selected.and_then(|id| self.session.as_ref().and_then(|s| s.find(id))) {
                     detail_view(ui, e, &mut self.show_pw, &mut self.confirm_delete, &mut action);
                 } else {
@@ -679,11 +731,12 @@ impl App {
         if let Some(form) = self.security.as_mut() {
             let mut open = true;
             egui::Window::new("安全設定")
-                .collapsible(false)
+                .title_bar(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
                 .show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    open = !theme::dialog_header(ui, "安全設定", &p);
                     let mut stripped = false;
                     egui::Grid::new("security_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                         ui.label("目前主密碼 *");
@@ -720,7 +773,7 @@ impl App {
                         RichText::new("注意：backups 資料夾裡的舊備份仍是舊主密碼與舊找回問題。").size(12.0).color(p.text2),
                     );
                     ui.add_space(8.0);
-                    if ui.add(theme::primary_button("儲存設定", &p).min_size(Vec2::new(120.0, 32.0))).clicked() {
+                    if ui.horizontal(|ui| ui.add(theme::primary_button("儲存設定", &p).min_size(Vec2::new(120.0, 32.0)))).inner.clicked() {
                         action = Some(Action::SubmitSecurity);
                     }
                 });
@@ -729,17 +782,162 @@ impl App {
             }
         }
 
+        // 對話框：產生密碼
+        if self.draft.is_none() {
+            self.generator = None; // 編輯已儲存或取消，對話框跟著關閉
+        }
+        if let Some(form) = self.generator.as_mut() {
+            let mut open = true;
+            let mut cancel = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            egui::Window::new("產生密碼")
+                .title_bar(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(300.0);
+                    open = !theme::dialog_header(ui, "產生密碼", &p);
+                    let mut enter = false;
+                    ui.horizontal(|ui| {
+                        ui.label("位數");
+                        let r = ui.add(
+                            TextEdit::singleline(&mut form.len)
+                                .char_limit(3)
+                                .margin(Vec2::new(10.0, 6.0))
+                                .desired_width(56.0),
+                        );
+                        form.len.retain(|c| c.is_ascii_digit());
+                        if std::mem::take(&mut form.focus) {
+                            r.request_focus();
+                        }
+                        if r.has_focus() {
+                            ui.ctx().output_mut(|o| o.ime = None); // 只輸入數字，停用中文輸入法
+                        }
+                        enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let range = format!("{}～{}", PasswordRules::MIN_LEN, PasswordRules::MAX_LEN);
+                        ui.label(RichText::new(range).size(12.5).color(p.text2));
+                    });
+                    ui.add_space(4.0);
+                    ui.scope(|ui| {
+                        // 方塊放大並加邊框，沒勾選時才看得清楚
+                        ui.spacing_mut().icon_width = 20.0;
+                        ui.spacing_mut().icon_width_inner = 12.0;
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.text3);
+                        for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                            v.rounding = egui::Rounding::same(5.0);
+                            v.fg_stroke = egui::Stroke::new(2.0_f32, p.accent); // 勾號
+                        }
+                        let label = |s: &str| RichText::new(s).color(p.text);
+                        ui.checkbox(&mut form.rules.upper, label("大寫英文（A–Z）"));
+                        ui.checkbox(&mut form.rules.lower, label("小寫英文（a–z）"));
+                        ui.checkbox(&mut form.rules.digits, label("數字（2–9）"));
+                        ui.checkbox(&mut form.rules.symbols, label("特殊符號（!@#$%^&*-_=+?）"));
+                    });
+                    ui.add_space(2.0);
+                    let check = form.rules();
+                    match &check {
+                        Ok(_) => ui.label(
+                            RichText::new("勾選的種類都至少出現一次；不使用易混淆的 I、O、l、0、1")
+                                .size(12.0)
+                                .color(p.text2),
+                        ),
+                        Err(e) => ui.label(RichText::new(e).size(12.0).color(p.error)),
+                    };
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let btn = theme::primary_button("產生", &p).min_size(Vec2::new(96.0, 32.0));
+                        if ui.add_enabled(check.is_ok(), btn).clicked() || (enter && check.is_ok()) {
+                            action = Some(Action::Generate);
+                        }
+                        if ui.add(egui::Button::new("取消").min_size(Vec2::new(80.0, 32.0))).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if !open || cancel {
+                self.generator = None;
+            }
+        }
+
+        // 對話框：版本更新
+        if let Some(state) = self.updater.as_mut() {
+            state.poll();
+            let mut open = true;
+            egui::Window::new("版本更新")
+                .title_bar(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    open = !theme::dialog_header(ui, "版本更新", &p);
+                    let current = update::Version::current();
+                    let note = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(12.5).color(p.text2));
+                    let main_button = |text: &str| theme::primary_button(text, &p).min_size(Vec2::new(120.0, 32.0));
+                    match state {
+                        update::State::Checking(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在檢查 GitHub 上的版本…");
+                            });
+                        }
+                        update::State::UpToDate => {
+                            ui.label("目前已是最新版本");
+                            note(ui, &format!("版本 {current}"));
+                        }
+                        update::State::Available(offer) => {
+                            ui.label(RichText::new(format!("有新版本 {}", offer.version)).font(theme::bold(15.0)));
+                            note(ui, &format!("目前版本 {current}。下載後會先驗證簽章，通過才會安裝；保險箱資料不受影響。"));
+                            ui.add_space(8.0);
+                            if ui.horizontal(|ui| ui.add(main_button("下載並安裝"))).inner.clicked() {
+                                action = Some(Action::InstallUpdate(offer.clone()));
+                            }
+                        }
+                        update::State::Installing(_, progress) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("正在下載並驗證… {:.0}%", *progress * 100.0));
+                            });
+                            ui.add(egui::ProgressBar::new(*progress).fill(p.accent).desired_height(6.0));
+                            note(ui, "關閉這個視窗會取消更新");
+                        }
+                        update::State::Ready(path) => {
+                            ui.label("更新完成，重新啟動後生效");
+                            let old = update::backup_path(path);
+                            let old = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            note(ui, &format!("舊版保留為 {old}，確認新版正常後可以刪除"));
+                            ui.add_space(8.0);
+                            if editing {
+                                ui.label(RichText::new("請先儲存或取消編輯中的內容").size(12.5).color(p.warn));
+                            }
+                            if ui.horizontal(|ui| ui.add_enabled(!editing, main_button("重新啟動"))).inner.clicked() {
+                                action = Some(Action::Restart(path.clone()));
+                            }
+                        }
+                        update::State::Failed(e) => {
+                            ui.label(RichText::new(e.as_str()).color(p.error));
+                            ui.add_space(8.0);
+                            if ui.button("重新檢查").clicked() {
+                                action = Some(Action::CheckUpdate);
+                            }
+                        }
+                    }
+                });
+            if !open {
+                self.updater = None; // 進行中的下載會因此取消
+            }
+        }
+
         // 對話框：匯出警告
         if self.confirm_export {
             let mut open = true;
             let mut cancel = false;
             egui::Window::new("匯出未加密的 CSV")
-                .collapsible(false)
+                .title_bar(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.set_max_width(420.0);
+                    ui.set_width(420.0);
+                    open = !theme::dialog_header(ui, "匯出未加密的 CSV", &p);
                     ui.label(RichText::new("⚠ 匯出的 CSV 沒有加密，任何人拿到都能看到所有密碼。").color(p.warn));
                     ui.label(RichText::new("建議只在緊急備份或搬家時使用，用完立刻刪除或存到安全的地方。").color(p.text2));
                     ui.add_space(10.0);
@@ -787,12 +985,14 @@ impl App {
             }
             Action::New => {
                 self.draft = Some(Entry::default());
+                self.tag_input.clear();
                 self.show_pw = false;
                 self.confirm_delete = false;
             }
             Action::Edit(id) => {
                 if let Some(e) = self.session.as_ref().and_then(|s| s.find(id)) {
                     self.draft = Some(e.clone());
+                    self.tag_input.clear();
                     self.show_pw = false;
                     self.confirm_delete = false;
                 }
@@ -826,11 +1026,46 @@ impl App {
                 self.security = Some(form);
             }
             Action::SubmitSecurity => self.submit_security(),
+            Action::CheckUpdate => {
+                let ctx = self.ctx.clone();
+                self.updater = Some(update::State::check(move || ctx.request_repaint()));
+            }
+            Action::InstallUpdate(offer) => {
+                let ctx = self.ctx.clone();
+                self.updater = Some(update::State::install(offer, move || ctx.request_repaint()));
+            }
+            Action::Restart(path) => {
+                // 帶上原本的參數（可能指定了保險箱位置）
+                match std::process::Command::new(&path).args(std::env::args_os().skip(1)).spawn() {
+                    Ok(_) => {
+                        self.lock();
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.set_status(format!("無法自動重新啟動，請手動開啟程式：{e}"), true),
+                }
+            }
+            Action::OpenGenerator => self.generator = Some(GeneratorForm::new(self.gen_rules)),
+            Action::Generate => {
+                let Some(Ok(rules)) = self.generator.as_ref().map(GeneratorForm::rules) else { return };
+                let Some(draft) = self.draft.as_mut() else { return };
+                match vault::generate_password(&rules) {
+                    Ok(pw) => {
+                        draft.password.zeroize();
+                        draft.password = pw;
+                        self.show_pw = true;
+                        self.gen_rules = rules;
+                        self.generator = None;
+                        self.set_status("已產生新密碼，按「儲存」後才會生效", false);
+                    }
+                    Err(e) => self.set_status(format!("產生失敗：{e}"), true),
+                }
+            }
         }
     }
 
     fn save_draft(&mut self) {
         let Some(mut draft) = self.draft.take() else { return };
+        add_tags(&mut draft.tags, &mut self.tag_input); // 打了字但還沒按 Enter 的標籤也一起存
         if draft.title.trim().is_empty() {
             self.draft = Some(draft);
             self.set_status("名稱不可空白", true);
@@ -942,12 +1177,14 @@ impl App {
     fn lock(&mut self) {
         self.session = None; // Entry 在 drop 時會清零
         self.draft = None;
+        self.tag_input.zeroize();
         self.search.zeroize();
         self.selected = None;
         self.show_pw = false;
         self.confirm_delete = false;
         self.confirm_export = false;
         self.security = None;
+        self.generator = None;
         self.recover = None;
         self.login_error = None;
         self.clear_copied_secret();
@@ -1032,7 +1269,13 @@ impl Drop for App {
 
 // ───────────────────────── 畫面元件 ─────────────────────────
 
-fn edit_form(ui: &mut egui::Ui, d: &mut Entry, show_pw: &mut bool, action: &mut Option<Action>) {
+fn edit_form(
+    ui: &mut egui::Ui,
+    d: &mut Entry,
+    tag_input: &mut String,
+    show_pw: &mut bool,
+    action: &mut Option<Action>,
+) {
     let p = theme::palette(ui.ctx());
     ui.label(RichText::new(if d.id == 0 { "新增帳號" } else { "編輯帳號" }).font(theme::bold(22.0)).color(p.text));
     ui.add_space(14.0);
@@ -1064,10 +1307,8 @@ fn edit_form(ui: &mut egui::Ui, d: &mut Entry, show_pw: &mut bool, action: &mut 
         });
         row(ui, "密碼", &mut |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(theme::small_button("產生")).on_hover_text("產生 20 字元隨機密碼").clicked() {
-                    d.password.zeroize();
-                    d.password = vault::generate_password(20);
-                    *show_pw = true;
+                if ui.add(theme::small_button("產生…")).on_hover_text("自訂規則產生隨機密碼").clicked() {
+                    *action = Some(Action::OpenGenerator);
                 }
                 if ui.add(theme::small_button(if *show_pw { "隱藏" } else { "顯示" })).clicked() {
                     *show_pw = !*show_pw;
@@ -1081,8 +1322,37 @@ fn edit_form(ui: &mut egui::Ui, d: &mut Entry, show_pw: &mut bool, action: &mut 
             });
         });
         row(ui, "標籤", &mut |ui| {
-            ui.add(field(&mut d.tags).hint_text("用空白或逗號分隔，例如：客服 正式環境").desired_width(w));
+            // 輸入法選字時的 Enter 是「確認選字」，不能當成新增標籤
+            let ime_busy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+            let r = ui.add(field(tag_input).hint_text("輸入後按 Enter 新增標籤").desired_width(w));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if !ime_busy {
+                    add_tags(&mut d.tags, tag_input);
+                }
+                r.request_focus(); // 可以接著輸入下一個
+            }
         });
+        let tags = split_tags(&d.tags);
+        if !tags.is_empty() {
+            let mut remove = None;
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                    for (i, tag) in tags.iter().enumerate() {
+                        if theme::removable_chip(ui, tag, &p).clicked() {
+                            remove = Some(i);
+                        }
+                    }
+                });
+            });
+            if let Some(i) = remove {
+                let mut left = tags.clone();
+                left.remove(i);
+                let joined = left.join(",");
+                d.tags = joined;
+            }
+        }
         ui.horizontal_top(|ui| {
             ui.add_sized([label_w, 30.0], egui::Label::new(RichText::new("備註").color(p.text2)));
             ui.add(
@@ -1114,11 +1384,7 @@ fn detail_view(
 ) {
     let p = theme::palette(ui.ctx());
     let title = if e.title.is_empty() { "(未命名)" } else { e.title.as_str() };
-    let tags: Vec<&str> = e
-        .tags
-        .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tags = split_tags(&e.tags);
 
     // 標題區：頭像 + 名稱 + 標籤
     ui.horizontal(|ui| {
@@ -1332,6 +1598,24 @@ fn password_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) 
     (resp, text.len() != before)
 }
 
+/// 拆出各個標籤。逗號與空白都算分隔，舊資料和 CSV 匯入的寫法才讀得懂。
+fn split_tags(tags: &str) -> Vec<&str> {
+    tags.split(|c: char| matches!(c, ',' | '，' | '、') || c.is_whitespace()).filter(|t| !t.is_empty()).collect()
+}
+
+/// 把輸入框的文字加進標籤（重複的略過），並清空輸入框。
+fn add_tags(tags: &mut String, input: &mut String) {
+    let mut all = split_tags(tags);
+    for t in split_tags(input) {
+        if !all.contains(&t) {
+            all.push(t);
+        }
+    }
+    let joined = all.join(",");
+    *tags = joined;
+    input.clear();
+}
+
 fn matches_terms(e: &Entry, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
@@ -1383,4 +1667,29 @@ fn default_vault_path() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("vault.dat")))
         .unwrap_or_else(|| PathBuf::from("vault.dat"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_added_and_split() {
+        let mut tags = "客服 正式環境".to_string(); // 舊資料：空白分隔
+        let mut input = "  VPN ".to_string();
+        add_tags(&mut tags, &mut input);
+        assert_eq!(tags, "客服,正式環境,VPN");
+        assert!(input.is_empty());
+
+        // 重複的不再加入；空白輸入不影響
+        for text in ["VPN", "   ", ""] {
+            input = text.into();
+            add_tags(&mut tags, &mut input);
+            assert_eq!(split_tags(&tags), ["客服", "正式環境", "VPN"]);
+        }
+        // 一次貼上多個
+        input = "a，b、c".into();
+        add_tags(&mut tags, &mut input);
+        assert_eq!(split_tags(&tags), ["客服", "正式環境", "VPN", "a", "b", "c"]);
+    }
 }
